@@ -112,8 +112,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             val viewModel: AppViewModel = viewModel()
             val appearance by viewModel.appearance.collectAsStateWithLifecycle()
-            var showPoster by remember { mutableStateOf(true) }
-            val dismissPoster = { showPoster = false }
             GuanGuanHuaTheme(
                 darkTheme = appearance.isDark(isSystemInDarkTheme()),
                 theater = appearance == com.guanguanhua.app.ui.theme.Appearance.Theater,
@@ -293,7 +291,6 @@ class MainActivity : ComponentActivity() {
                                     viewModel = viewModel,
                                     onOpenWidget = { navController.navigate("profile/widget") },
                                     onOpenEdit = { navController.navigate("profile/edit") },
-                                    onReplayPoster = { showPoster = true },
                                 )
                             }
                             composable("trips") {
@@ -337,9 +334,6 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         }
-                    }
-                    if (showPoster) {
-                        com.guanguanhua.app.ui.BirthdayPoster(onDismiss = dismissPoster)
                     }
                     LoadingScrim(visible = isBusy)
                 }

@@ -111,7 +111,6 @@ fun ProfileScreen(
     viewModel: AppViewModel,
     onOpenWidget: () -> Unit = {},
     onOpenEdit: () -> Unit = {},
-    onReplayPoster: () -> Unit = {},
 ) {
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
@@ -231,8 +230,6 @@ fun ProfileScreen(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
             )
-            Spacer(Modifier.height(12.dp))
-            PillButton("再看一遍海报", filled = false, onClick = onReplayPoster)
         }
         SoftCard(modifier = Modifier.fillMaxWidth()) {
             Text("家庭码", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)

@@ -389,10 +389,9 @@ private val TheaterColors = darkColorScheme(
 fun GuanGuanHuaTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     theater: Boolean = false,
-    birthday: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val useTheater = theater || birthday
+    val useTheater = theater
     val dark = useTheater || darkTheme
     val qColors = when {
         useTheater -> TheaterQColors
