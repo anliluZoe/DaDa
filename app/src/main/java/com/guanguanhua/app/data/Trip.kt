@@ -79,3 +79,14 @@ data class NearbyPlace(
     val lng: Double,
     val meters: Int,
 )
+
+/**
+ * 一趟旅程的分享链接。`shared` 为 false 时表示还没分享过。
+ * `tripId` 不是后端字段，是本地记下来「这个链接属于哪一趟」，免得切了旅程还显示旧链接。
+ */
+data class TripShare(
+    val tripId: Long = 0,
+    val shared: Boolean = false,
+    val url: String? = null,
+    val showAmount: Boolean = false,
+)

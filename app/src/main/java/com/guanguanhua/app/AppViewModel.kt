@@ -20,6 +20,7 @@ import com.guanguanhua.app.data.MemberDto
 import com.guanguanhua.app.data.SessionDto
 import com.guanguanhua.app.data.SessionFeatures
 import com.guanguanhua.app.data.TripDetail
+import com.guanguanhua.app.data.TripShare
 import com.guanguanhua.app.data.TripState
 import com.guanguanhua.app.data.TripStopWrite
 import com.guanguanhua.app.data.WidgetDto
@@ -146,6 +147,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _openedTrip = MutableStateFlow<TripDetail?>(null)
     val openedTrip: StateFlow<TripDetail?> = _openedTrip.asStateFlow()
 
+    private val _tripShare = MutableStateFlow(TripShare())
+    /** 正在看的那趟旅程的分享状态；链接由后端拼好，App 只负责复制和发出去。 */
+    val tripShare: StateFlow<TripShare> = _tripShare.asStateFlow()
+
     init {
         prefs.edit(commit = true) { putString("serverUrl", _session.value.serverUrl) }
         readCachedFeatures()
@@ -227,6 +232,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _headaches.value = emptyMap()
                 _members.value = emptyList()
                 _trips.value = TripState()
+                _tripShare.value = TripShare()
                 prefs.edit {
                     remove("token")
                     remove("householdCode")
@@ -663,6 +669,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 打开分享弹窗时先问一次后端：这趟旅程现在有没有链接。失败就当没有，不弹提示。 */
+    fun loadTripShare(tripId: Long) {
+        if (!_features.value.tripShare) return
+        viewModelScope.launch {
+            runCatching { repo.tripShare(tripId) }
+                .onSuccess { _tripShare.value = it.copy(tripId = tripId) }
+                .onFailure { _tripShare.value = TripShare(tripId = tripId) }
+        }
+    }
+
+    fun createTripShare(tripId: Long) {
+        viewModelScope.launch {
+            track(_busyCount) {
+                runCatching { repo.createTripShare(tripId) }
+                    .onSuccess {
+                        _tripShare.value = it.copy(tripId = tripId)
+                        _statusMessage.value = "链接好了，发出去吧"
+                    }
+                    .onFailure { _statusMessage.value = it.message ?: "链接没生成" }
+            }
+        }
+    }
+
+    fun setTripShareAmount(tripId: Long, showAmount: Boolean) {
+        viewModelScope.launch {
+            track(_busyCount) {
+                runCatching { repo.setTripShareAmount(tripId, showAmount) }
+                    .onSuccess { _tripShare.value = it.copy(tripId = tripId) }
+                    .onFailure { _statusMessage.value = it.message ?: "没改成" }
+            }
+        }
+    }
+
+    fun revokeTripShare(tripId: Long) {
+        viewModelScope.launch {
+            track(_busyCount) {
+                runCatching { repo.deleteTripShare(tripId) }
+                    .onSuccess {
+                        _tripShare.value = TripShare(tripId = tripId)
+                        _statusMessage.value = "分享关掉了，旧链接已经打不开"
+                    }
+                    .onFailure { _statusMessage.value = it.message ?: "没关掉" }
+            }
+        }
+    }
+
     fun setAppearance(value: Appearance) {
         prefs.edit { putString(PREF_APPEARANCE, value.prefValue) }
         _appearance.value = value
@@ -865,6 +917,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _features.value = SessionFeatures(
             healthSharing = prefs.getBoolean(PREF_FEATURE_SHARING, false),
             headacheLog = prefs.getBoolean(PREF_FEATURE_HEADACHE, false),
+            tripShare = prefs.getBoolean(PREF_FEATURE_TRIP_SHARE, false),
         )
     }
 
@@ -874,6 +927,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit {
             putBoolean(PREF_FEATURE_SHARING, next.healthSharing)
             putBoolean(PREF_FEATURE_HEADACHE, next.headacheLog)
+            putBoolean(PREF_FEATURE_TRIP_SHARE, next.tripShare)
         }
     }
 
@@ -895,6 +949,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val PREF_MEMBERS = "members"
         private const val PREF_FEATURE_SHARING = "featureHealthSharing"
         private const val PREF_FEATURE_HEADACHE = "featureHeadacheLog"
+        private const val PREF_FEATURE_TRIP_SHARE = "featureTripShare"
         const val PREF_MEMBER_ID = "memberId"
     }
 }

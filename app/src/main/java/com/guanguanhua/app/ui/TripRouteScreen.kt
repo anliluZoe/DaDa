@@ -87,6 +87,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.guanguanhua.app.AppViewModel
 import com.guanguanhua.app.UserProfile
+import com.guanguanhua.app.data.TripShare
 import com.guanguanhua.app.data.TripStop
 import com.guanguanhua.app.trip.MapFrame
 import com.guanguanhua.app.trip.TripMath
@@ -198,6 +199,8 @@ fun TripRouteScreen(viewModel: AppViewModel, tripId: Long, onBack: () -> Unit) {
     val opened by viewModel.openedTrip.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val profile by viewModel.profile.collectAsStateWithLifecycle()
+    val features by viewModel.features.collectAsStateWithLifecycle()
+    val share by viewModel.tripShare.collectAsStateWithLifecycle()
     LaunchedEffect(tripId) { viewModel.openTrip(tripId) }
     val trip = opened?.takeIf { it.id == tripId } ?: trips.active?.takeIf { it.id == tripId }
     var day by rememberSaveable { mutableStateOf("all") }
@@ -205,8 +208,11 @@ fun TripRouteScreen(viewModel: AppViewModel, tripId: Long, onBack: () -> Unit) {
     var playStopId by rememberSaveable { mutableStateOf(0L) }
     var deletingId by rememberSaveable { mutableStateOf(0L) }
     var renaming by rememberSaveable { mutableStateOf(false) }
+    var sharing by rememberSaveable { mutableStateOf(false) }
+    var revoking by rememberSaveable { mutableStateOf(false) }
     val shown = trip?.stops.orEmpty().filter { day == "all" || it.visitedOn == day }
     val mapped = shown.count { it.lat != null && it.lng != null }
+    LaunchedEffect(sharing) { if (sharing) viewModel.loadTripShare(tripId) }
 
     SubpageScaffold(title = trip?.name ?: "这次路线", onBack = onBack) { inner ->
         Column(
@@ -230,6 +236,15 @@ fun TripRouteScreen(viewModel: AppViewModel, tripId: Long, onBack: () -> Unit) {
                     color = QTheme.colors.muted,
                     modifier = Modifier.weight(1f),
                 )
+                if (features.tripShare) {
+                    Text(
+                        "分享",
+                        color = QTheme.colors.sky,
+                        modifier = Modifier
+                            .clickable(enabled = !isBusy) { sharing = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
                 Text(
                     "改名字",
                     color = QTheme.colors.sky,
@@ -237,7 +252,7 @@ fun TripRouteScreen(viewModel: AppViewModel, tripId: Long, onBack: () -> Unit) {
                         .clickable(enabled = !isBusy) {
                             renaming = true
                         }
-                        .padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+                        .padding(start = 8.dp, top = 4.dp, bottom = 4.dp),
                 )
             }
             if (!trip.active) {
@@ -454,6 +469,40 @@ fun TripRouteScreen(viewModel: AppViewModel, tripId: Long, onBack: () -> Unit) {
             onSave = { next ->
                 viewModel.renameTrip(naming.id, next) { renaming = false }
             },
+        )
+    }
+    val sharingTrip = routeTrip
+    if (sharing && sharingTrip != null) {
+        TripShareDialog(
+            share = share.takeIf { it.tripId == sharingTrip.id } ?: TripShare(tripId = sharingTrip.id),
+            busy = isBusy,
+            onDismiss = { sharing = false },
+            onCreate = { viewModel.createTripShare(sharingTrip.id) },
+            onToggleAmount = { viewModel.setTripShareAmount(sharingTrip.id, it) },
+            onRevoke = { revoking = true },
+            onMessage = { viewModel.postStatus(it) },
+        )
+    }
+    if (revoking && sharingTrip != null) {
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) revoking = false },
+            title = { Text("关掉分享？") },
+            text = { Text("之前发出去的链接会立刻打不开，想看只能重新生成一个。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !isBusy,
+                    onClick = {
+                        viewModel.revokeTripShare(sharingTrip.id)
+                        revoking = false
+                        sharing = false
+                    },
+                ) { Text("关掉", color = QTheme.colors.coral) }
+            },
+            dismissButton = {
+                TextButton(enabled = !isBusy, onClick = { revoking = false }) { Text("先留着") }
+            },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
         )
     }
 }

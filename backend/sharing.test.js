@@ -23,10 +23,10 @@ test("household members can read each other's health data but only write their o
     });
 
     // 新 App 用 features 判断后端能力；老 App 会忽略这个字段。
-    assert.deepEqual(alice.features, { healthSharing: true, headacheLog: true });
-    assert.deepEqual(bob.features, { healthSharing: true, headacheLog: true });
+    assert.deepEqual(alice.features, { healthSharing: true, headacheLog: true, tripShare: true });
+    assert.deepEqual(bob.features, { healthSharing: true, headacheLog: true, tripShare: true });
     const session = await json(base, "GET", "/api/session", null, alice.token);
-    assert.deepEqual(session.features, { healthSharing: true, headacheLog: true });
+    assert.deepEqual(session.features, { healthSharing: true, headacheLog: true, tripShare: true });
 
     const cycle = await json(
       base,

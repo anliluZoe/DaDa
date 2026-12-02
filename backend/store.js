@@ -27,6 +27,23 @@ class Store {
     this.migrateCycles();
     this.migrateHeadaches();
     this.migrateTrips();
+    this.migrateTripShares();
+  }
+
+  /**
+   * 旅程分享：一趟旅程最多一个链接，token 就是全部权限。
+   * 撤销直接删行，重新分享会换一个新 token，旧链接当场失效。
+   */
+  migrateTripShares() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS trip_shares (
+        trip_id INTEGER PRIMARY KEY REFERENCES trips(id) ON DELETE CASCADE,
+        token TEXT UNIQUE NOT NULL,
+        created_by INTEGER NOT NULL REFERENCES members(id),
+        created_at INTEGER NOT NULL,
+        show_amount INTEGER NOT NULL DEFAULT 0
+      );
+    `);
   }
 
   /** 旅行跟家庭走：两个人共用一段进行中的旅程。 */
@@ -152,6 +169,67 @@ class Store {
     if (!trimmed) return { error: "name" };
     this.db.prepare("UPDATE trips SET name = ? WHERE id = ? AND household_id = ?").run(trimmed, tripId, householdId);
     return this.tripById(householdId, tripId);
+  }
+
+  /** 已有链接原样返回（重复点分享不会换链接）；没有才新建。 */
+  createTripShare(householdId, tripId, memberId, now = Date.now()) {
+    const trip = this.tripById(householdId, tripId);
+    if (!trip) return null;
+    const existing = this.tripShare(householdId, tripId);
+    if (existing) return existing;
+    this.db
+      .prepare(
+        `INSERT INTO trip_shares(trip_id, token, created_by, created_at, show_amount)
+         VALUES (?,?,?,?,0)`
+      )
+      .run(tripId, newShareToken(), memberId, now);
+    return this.tripShare(householdId, tripId);
+  }
+
+  tripShare(householdId, tripId) {
+    const trip = this.tripById(householdId, tripId);
+    if (!trip) return null;
+    return this.db.prepare("SELECT * FROM trip_shares WHERE trip_id = ?").get(tripId) || null;
+  }
+
+  setTripShareAmount(householdId, tripId, showAmount) {
+    const share = this.tripShare(householdId, tripId);
+    if (!share) return null;
+    this.db
+      .prepare("UPDATE trip_shares SET show_amount = ? WHERE trip_id = ?")
+      .run(showAmount ? 1 : 0, tripId);
+    return this.tripShare(householdId, tripId);
+  }
+
+  removeTripShare(householdId, tripId) {
+    const trip = this.tripById(householdId, tripId);
+    if (!trip) return null;
+    this.db.prepare("DELETE FROM trip_shares WHERE trip_id = ?").run(tripId);
+    return true;
+  }
+
+  /**
+   * 公开访问只认 token，不认家庭：不做 household 过滤，否则分享页就没法给外人看。
+   * 返回带 share 字段的 trip 行，找不到 / token 形状不对都返回 null。
+   */
+  tripByShareToken(token) {
+    const trimmed = String(token == null ? "" : token).trim();
+    if (!SHARE_TOKEN.test(trimmed)) return null;
+    return (
+      this.db
+        .prepare(
+          `SELECT t.id, t.household_id, t.name, t.started_at, t.ended_at, t.planned_end,
+                  t.created_by, t.created_at, m.name AS created_by_name,
+                  sh.show_amount,
+                  (SELECT COUNT(*) FROM trip_stops s WHERE s.trip_id = t.id) AS stop_count,
+                  (SELECT COALESCE(SUM(s.amount_cents), 0) FROM trip_stops s WHERE s.trip_id = t.id) AS spent_cents
+           FROM trip_shares sh
+           JOIN trips t ON t.id = sh.trip_id
+           JOIN members m ON m.id = t.created_by
+           WHERE sh.token = ?`
+        )
+        .get(trimmed) || null
+    );
   }
 
   listStops(tripId) {
@@ -815,6 +893,13 @@ const MAX_PAINKILLERS_PER_DAY = 20;
 const MAX_HEADACHE_NOTE = 200;
 const TRIP_KINDS = ["住宿", "美食", "风景", "博物馆", "杂物店"];
 const TRIP_STOP_PHOTO_MAX = 6;
+
+/** 12 字节随机数转 base64url 正好 16 个字符，96 bit，猜不出来。 */
+const SHARE_TOKEN = /^[A-Za-z0-9_-]{16}$/;
+
+function newShareToken() {
+  return crypto.randomBytes(12).toString("base64url");
+}
 
 function normalizeWidgetCaptionColor(value) {
   if (value == null || String(value).trim() === "") return DEFAULT_WIDGET_CAPTION_COLOR;

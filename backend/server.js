@@ -4,6 +4,7 @@ const cors = require("cors");
 const multer = require("multer");
 const { Store, normalizeWidgetCaptionColor, TRIP_KINDS, TRIP_STOP_PHOTO_MAX, MAX_PAINKILLERS_PER_DAY, MAX_HEADACHE_NOTE } = require("./store");
 const { UpdateStore } = require("./updates");
+const { attachShareRoutes, shareUrl } = require("./share");
 
 const DATA_ROOT = process.env.SAVE_MONEY_DATA || path.join(__dirname, "data");
 const store = new Store(DATA_ROOT);
@@ -13,8 +14,8 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-/** 新 App 靠这个标记判断后端是否支持互相查看和头疼记录；老后端没有该字段。 */
-const FEATURES = { healthSharing: true, headacheLog: true };
+/** 新 App 靠这个标记判断后端是否支持互相查看、头疼记录和分享旅程；老后端没有该字段。 */
+const FEATURES = { healthSharing: true, headacheLog: true, tripShare: true };
 
 function requireMember(req, res, next) {
   const header = req.get("authorization") || "";
@@ -34,6 +35,9 @@ function fileUrl(req, filename) {
   if (!filename) return null;
   return `${req.protocol}://${req.get("host")}/api/files/${encodeURIComponent(filename)}`;
 }
+
+/** 分享页和 /api/shared/:token 是公开的，只认 token。 */
+attachShareRoutes(app, { store, fileUrl });
 
 function memberJson(req, member) {
   return {
@@ -598,6 +602,60 @@ app.get("/api/files/:filename", (req, res) => {
   const filePath = store.photoPath(req.params.filename);
   if (!filePath) return res.status(404).json({ detail: "没有这张图" });
   res.sendFile(filePath);
+});
+
+function shareJson(req, share) {
+  if (!share) return { shared: false };
+  return {
+    shared: true,
+    token: share.token,
+    url: shareUrl(req, share.token),
+    showAmount: Boolean(share.show_amount),
+    createdAt: Number(share.created_at),
+  };
+}
+
+/** 只有本家庭、且这段旅程确实存在时才能动分享；别的家庭一律 404。 */
+function ownTripOr404(req, res) {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(404).json({ detail: "找不到这段旅程" });
+    return null;
+  }
+  const row = store.tripById(req.member.household_id, id);
+  if (!row) {
+    res.status(404).json({ detail: "找不到这段旅程" });
+    return null;
+  }
+  return row;
+}
+
+app.get("/api/trips/:id/share", requireMember, (req, res) => {
+  if (!ownTripOr404(req, res)) return;
+  res.json(shareJson(req, store.tripShare(req.member.household_id, Number(req.params.id))));
+});
+
+app.post("/api/trips/:id/share", requireMember, (req, res) => {
+  if (!ownTripOr404(req, res)) return;
+  const share = store.createTripShare(req.member.household_id, Number(req.params.id), req.member.id);
+  res.json(shareJson(req, share));
+});
+
+app.patch("/api/trips/:id/share", requireMember, (req, res) => {
+  if (!ownTripOr404(req, res)) return;
+  const showAmount = req.body?.showAmount;
+  if (typeof showAmount !== "boolean") {
+    return res.status(400).json({ detail: "这里只能改「要不要显示花费」" });
+  }
+  const share = store.setTripShareAmount(req.member.household_id, Number(req.params.id), showAmount);
+  if (!share) return res.status(404).json({ detail: "这段旅程还没有分享链接" });
+  res.json(shareJson(req, share));
+});
+
+app.delete("/api/trips/:id/share", requireMember, (req, res) => {
+  if (!ownTripOr404(req, res)) return;
+  store.removeTripShare(req.member.household_id, Number(req.params.id));
+  res.json({ shared: false });
 });
 
 const port = Number(process.env.PORT || 8080);

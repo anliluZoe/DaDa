@@ -40,6 +40,7 @@ data class MemberDto(
 data class SessionFeatures(
     val healthSharing: Boolean = false,
     val headacheLog: Boolean = false,
+    val tripShare: Boolean = false,
 )
 
 data class SessionDto(
@@ -234,7 +235,34 @@ interface GuanGuanHuaApi {
         @Path("id") id: Long,
         @Body body: okhttp3.RequestBody,
     ): Response<List<TripStop>>
+
+    @GET("api/trips/{id}/share")
+    suspend fun tripShare(
+        @Header("Authorization") authorization: String,
+        @Path("id") id: Long,
+    ): Response<TripShare>
+
+    @POST("api/trips/{id}/share")
+    suspend fun createTripShare(
+        @Header("Authorization") authorization: String,
+        @Path("id") id: Long,
+    ): Response<TripShare>
+
+    @PATCH("api/trips/{id}/share")
+    suspend fun setTripShareAmount(
+        @Header("Authorization") authorization: String,
+        @Path("id") id: Long,
+        @Body body: TripShareAmountBody,
+    ): Response<TripShare>
+
+    @DELETE("api/trips/{id}/share")
+    suspend fun deleteTripShare(
+        @Header("Authorization") authorization: String,
+        @Path("id") id: Long,
+    ): Response<TripShare>
 }
+
+data class TripShareAmountBody(val showAmount: Boolean)
 
 private data class CycleWriteBody(val start: String, val end: String?)
 private data class HeadacheWriteBody(val headache: Boolean, val painkillers: Int, val note: String?)
@@ -409,6 +437,18 @@ class HouseholdRepository(private val app: Application) {
 
     suspend fun reorderTripStops(tripId: Long, orderedIds: List<Long>): List<TripStop> =
         unwrap(api().reorderTripStops(bearer(), tripId, jsonBody(TripReorderBody(orderedIds))), "顺序没改成")
+
+    suspend fun tripShare(tripId: Long): TripShare =
+        unwrap(api().tripShare(bearer(), tripId), "分享状态没拿到")
+
+    suspend fun createTripShare(tripId: Long): TripShare =
+        unwrap(api().createTripShare(bearer(), tripId), "链接没生成")
+
+    suspend fun setTripShareAmount(tripId: Long, showAmount: Boolean): TripShare =
+        unwrap(api().setTripShareAmount(bearer(), tripId, TripShareAmountBody(showAmount)), "没改成")
+
+    suspend fun deleteTripShare(tripId: Long): TripShare =
+        unwrap(api().deleteTripShare(bearer(), tripId), "分享没关掉")
 
     private data class TripStartBody(val name: String, val plannedEnd: String?)
     private data class TripRenameBody(val name: String)
