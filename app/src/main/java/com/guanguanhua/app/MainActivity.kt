@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material3.Icon
@@ -57,7 +57,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.guanguanhua.app.ui.CycleScreen
+import com.guanguanhua.app.ui.HeadacheMonthsScreen
+import com.guanguanhua.app.ui.HealthScreen
 import com.guanguanhua.app.ui.LoadingScrim
 import com.guanguanhua.app.ui.ProfileEditScreen
 import com.guanguanhua.app.ui.ProfileScreen
@@ -70,11 +71,12 @@ import com.guanguanhua.app.widget.WidgetRefreshWorker
 import kotlinx.coroutines.delay
 
 private const val FOREGROUND_POLL_MS = 30_000L
+private const val KEY_HEALTH_JUMP = "healthJump"
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector)
 
 private val TABS = listOf(
-    Tab("cycle", "周期", Icons.Outlined.CalendarMonth),
+    Tab("health", "健康", Icons.Outlined.Favorite),
     Tab("trips", "足迹", Icons.Outlined.Map),
     Tab("profile", "我们", Icons.Outlined.People),
 )
@@ -84,7 +86,7 @@ class MainActivity : ComponentActivity() {
     /** 从桌面组件点进来，打开「我们 → 桌面组件」。 */
     private val openWidget = mutableStateOf(false)
 
-    /** 从经期提醒点进来，打开周期页。 */
+    /** 从经期提醒点进来，打开「健康」页。 */
     private val openCycle = mutableStateOf(false)
 
     private val openRecordStop = mutableStateOf(false)
@@ -124,7 +126,7 @@ class MainActivity : ComponentActivity() {
                 val backStackEntry by navController.currentBackStackEntryAsState()
                 val currentRoute = backStackEntry?.destination?.route
                 val showBottomBar = session.joined && TABS.any { it.route == currentRoute }
-                val startDestination = remember { if (session.joined) "cycle" else "profile" }
+                val startDestination = remember { if (session.joined) "health" else "profile" }
                 val snackbar = remember { SnackbarHostState() }
                 var askEndOnList by remember { mutableStateOf(false) }
 
@@ -188,7 +190,7 @@ class MainActivity : ComponentActivity() {
                     val pendingCycle = openCycle.value
                     LaunchedEffect(pendingCycle, session.joined) {
                         if (!pendingCycle || !session.joined) return@LaunchedEffect
-                        navController.navigate("cycle") {
+                        navController.navigate("health") {
                             popUpTo(navController.graph.findStartDestination().id) {
                                 saveState = true
                             }
@@ -285,7 +287,36 @@ class MainActivity : ComponentActivity() {
                             startDestination = startDestination,
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                         ) {
-                            composable("cycle") { CycleScreen(viewModel = viewModel) }
+                            composable("health") { entry ->
+                                val jump by entry.savedStateHandle
+                                    .getStateFlow<String?>(KEY_HEALTH_JUMP, null)
+                                    .collectAsStateWithLifecycle()
+                                HealthScreen(
+                                    viewModel = viewModel,
+                                    jump = jump,
+                                    onJumpConsumed = { entry.savedStateHandle[KEY_HEALTH_JUMP] = null },
+                                    onOpenMonths = { memberId ->
+                                        navController.navigate("health/months/$memberId")
+                                    },
+                                )
+                            }
+                            composable(
+                                route = "health/months/{memberId}",
+                                arguments = listOf(navArgument("memberId") { type = NavType.LongType }),
+                            ) { entry ->
+                                val memberId = entry.arguments?.getLong("memberId")
+                                    ?: viewModel.session.value.memberId
+                                HeadacheMonthsScreen(
+                                    viewModel = viewModel,
+                                    memberId = memberId,
+                                    onBack = { navController.popBackStack() },
+                                    onPickMonth = { month ->
+                                        navController.previousBackStackEntry?.savedStateHandle
+                                            ?.set(KEY_HEALTH_JUMP, "$memberId|$month")
+                                        navController.popBackStack()
+                                    },
+                                )
+                            }
                             composable("profile") {
                                 ProfileScreen(
                                     viewModel = viewModel,

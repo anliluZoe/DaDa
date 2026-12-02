@@ -6,24 +6,30 @@ import android.net.Uri
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.gson.Gson
 import com.guanguanhua.app.cycle.CycleCache
 import com.guanguanhua.app.cycle.CycleMath
-import com.guanguanhua.app.trip.TripCache
-import com.guanguanhua.app.trip.TripMath
 import com.guanguanhua.app.data.ApiConfig
 import com.guanguanhua.app.data.CycleRecord
 import com.guanguanhua.app.data.CycleSettings
 import com.guanguanhua.app.data.CycleState
+import com.guanguanhua.app.data.HeadacheDay
+import com.guanguanhua.app.data.HeadacheState
 import com.guanguanhua.app.data.HouseholdFullException
 import com.guanguanhua.app.data.MemberDto
 import com.guanguanhua.app.data.SessionDto
+import com.guanguanhua.app.data.SessionFeatures
 import com.guanguanhua.app.data.TripDetail
 import com.guanguanhua.app.data.TripState
 import com.guanguanhua.app.data.TripStopWrite
 import com.guanguanhua.app.data.WidgetDto
+import com.guanguanhua.app.headache.HeadacheCache
+import com.guanguanhua.app.headache.HeadacheMath
 import com.guanguanhua.app.notify.CycleReminder
 import com.guanguanhua.app.notify.TripEndReminderWorker
 import com.guanguanhua.app.notify.TripOngoing
+import com.guanguanhua.app.trip.TripCache
+import com.guanguanhua.app.trip.TripMath
 import com.guanguanhua.app.ui.theme.Appearance
 import com.guanguanhua.app.widget.WidgetCache
 import com.guanguanhua.app.widget.WidgetCopy
@@ -53,6 +59,7 @@ data class HouseholdSession(
     val serverUrl: String,
     val token: String,
     val householdCode: String,
+    val memberId: Long = 0L,
 ) {
     val joined: Boolean get() = token.isNotBlank()
 }
@@ -66,15 +73,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val repo = (app as GuanGuanHuaApp).repository
     private val prefs = app.getSharedPreferences("session", Context.MODE_PRIVATE)
+    private val gson = Gson()
 
     private val _session = MutableStateFlow(
         HouseholdSession(
             serverUrl = ApiConfig.resolvedServerUrl(prefs.getString("serverUrl", null)),
             token = prefs.getString("token", "")!!,
             householdCode = prefs.getString("householdCode", "")!!,
+            memberId = prefs.getLong(PREF_MEMBER_ID, 0L),
         )
     )
     val session: StateFlow<HouseholdSession> = _session.asStateFlow()
+
+    private val _members = MutableStateFlow<List<MemberDto>>(emptyList())
+    /** 家庭里的成员；服务端最多两个人，界面用它做「我 / TA」切换。 */
+    val members: StateFlow<List<MemberDto>> = _members.asStateFlow()
+
+    private val _features = MutableStateFlow(SessionFeatures())
+    /** 后端能力标记：老后端没有 features 时，互相查看和头疼记录都当不支持。 */
+    val features: StateFlow<SessionFeatures> = _features.asStateFlow()
 
     private val _joinPicker = MutableStateFlow<JoinMemberPicker?>(null)
     val joinPicker: StateFlow<JoinMemberPicker?> = _joinPicker.asStateFlow()
@@ -115,8 +132,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _widget = MutableStateFlow(WidgetCache.read(app))
     val widget: StateFlow<WidgetState> = _widget.asStateFlow()
 
-    private val _cycle = MutableStateFlow(CycleState())
-    val cycle: StateFlow<CycleState> = _cycle.asStateFlow()
+    private val _cycles = MutableStateFlow<Map<Long, CycleState>>(emptyMap())
+    /** 按成员 id 存经期；两个人互相可看，但只有本人能改。 */
+    val cycles: StateFlow<Map<Long, CycleState>> = _cycles.asStateFlow()
+
+    private val _headaches = MutableStateFlow<Map<Long, HeadacheState>>(emptyMap())
+    /** 按成员 id 存头疼记录。 */
+    val headaches: StateFlow<Map<Long, HeadacheState>> = _headaches.asStateFlow()
 
     private val _trips = MutableStateFlow(TripState())
     val trips: StateFlow<TripState> = _trips.asStateFlow()
@@ -126,11 +148,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         prefs.edit(commit = true) { putString("serverUrl", _session.value.serverUrl) }
+        readCachedFeatures()
+        readCachedMembers()
         if (_session.value.joined) {
-            val memberId = prefs.getLong(PREF_MEMBER_ID, 0L)
-            val cached = CycleCache.read(app)?.takeIf { it.memberId == memberId }
-            if (cached != null) _cycle.value = cached
-            TripCache.read(app)?.let { _trips.value = it }
+            loadHealthCaches()
             refresh()
         } else {
             _ready.value = true
@@ -148,11 +169,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     applyRemoteSession(repo.session())
                 }.onFailure { _statusMessage.value = it.message ?: "同步失败" }
                 runCatching { syncWidget() }
-                runCatching { syncCycles() }.onFailure { error ->
-                    if (!quiet && !_cycle.value.loaded) {
-                        _statusMessage.value = error.message ?: "周期同步失败"
-                    }
-                }
+                syncHealth()
                 runCatching { syncTrips() }.onFailure { error ->
                     if (!quiet && !_trips.value.loaded) {
                         _statusMessage.value = error.message ?: "旅程同步失败"
@@ -203,14 +220,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 TripOngoing.refresh(getApplication(), null)
                 TripCache.clear(getApplication())
                 WidgetCache.clear(getApplication())
+                CycleCache.clear(getApplication())
+                HeadacheCache.clear(getApplication())
                 _widget.value = WidgetState()
-                _cycle.value = CycleState()
+                _cycles.value = emptyMap()
+                _headaches.value = emptyMap()
+                _members.value = emptyList()
                 _trips.value = TripState()
                 prefs.edit {
                     remove("token")
                     remove("householdCode")
+                    remove(PREF_MEMBERS)
                 }
-                _session.update { it.copy(token = "", householdCode = "") }
+                _session.update { it.copy(token = "", householdCode = "", memberId = 0L) }
                 _joinPicker.value = null
                 _ready.value = true
                 WidgetCache.publish(getApplication())
@@ -309,18 +331,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _statusMessage.value = "先加入家庭再记"
             return
         }
-        if (_cycle.value.cycles.any { it.start == iso }) {
+        val current = cycleState()
+        if (current.cycles.any { it.start == iso }) {
             _statusMessage.value = "这一天已经是开始日啦"
             return
         }
         val start = CycleMath.parse(iso) ?: return
-        val period = CycleMath.periodDays(_cycle.value.settings)
+        val period = CycleMath.periodDays(current.settings)
         val end = CycleMath.prefillEnd(start, period)
         viewModelScope.launch {
             track(_busyCount) {
                 runCatching { repo.createCycle(start.toString(), end.toString()) }
                     .onSuccess {
-                        runCatching { syncCycles() }
+                        runCatching { syncHealth() }
                         _statusMessage.value = "已记开始 · 按经期 $period 天填到 ${CycleMath.formatCn(end)}（可再改）"
                     }
                     .onFailure { _statusMessage.value = it.message ?: "没记上" }
@@ -329,7 +352,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun recordCycleEnd(iso: String) {
-        val cycles = _cycle.value.cycles
+        val cycles = cycleState().cycles
         val open = cycles.filter { it.end.isNullOrBlank() }.maxByOrNull { it.start } ?: cycles.maxByOrNull { it.start }
         if (open == null) {
             _statusMessage.value = "先记一个开始日吧"
@@ -355,7 +378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             track(_busyCount) {
                 runCatching { repo.updateCycle(id, start, end?.takeIf { it.isNotBlank() }) }
                     .onSuccess {
-                        runCatching { syncCycles() }
+                        runCatching { syncHealth() }
                         _statusMessage.value = success
                     }
                     .onFailure { _statusMessage.value = it.message ?: "没改成" }
@@ -365,15 +388,76 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setCycleReference(days: Int?) {
         val next = days?.coerceIn(CycleMath.REF_MIN, CycleMath.REF_MAX)
-        patchCycleSettings(_cycle.value.settings.copy(referenceCycleDays = next))
+        patchCycleSettings(cycleState().settings.copy(referenceCycleDays = next))
     }
 
     fun setCyclePeriodDays(days: Int) {
-        patchCycleSettings(_cycle.value.settings.copy(periodDays = days.coerceIn(CycleMath.PERIOD_MIN, CycleMath.PERIOD_MAX)))
+        patchCycleSettings(
+            cycleState().settings.copy(periodDays = days.coerceIn(CycleMath.PERIOD_MIN, CycleMath.PERIOD_MAX)),
+        )
     }
 
     fun setCycleRemind(enabled: Boolean) {
-        patchCycleSettings(_cycle.value.settings.copy(remindEnabled = enabled))
+        patchCycleSettings(cycleState().settings.copy(remindEnabled = enabled))
+    }
+
+    /** 今天还没记头疼时，一键记成「今天头疼了」，保留当天已有的颗数和备注。 */
+    fun markTodayHeadache() {
+        if (!_session.value.joined) {
+            _statusMessage.value = "先加入家庭再记"
+            return
+        }
+        val today = LocalDate.now().toString()
+        val existing = headacheState().days.firstOrNull { it.date == today }
+        if (existing?.headache == true) {
+            _statusMessage.value = "今天已经记过啦"
+            return
+        }
+        viewModelScope.launch {
+            track(_busyCount) {
+                runCatching {
+                    repo.saveHeadacheDay(today, headache = true, painkillers = existing?.painkillers ?: 0, note = existing?.note)
+                }.onSuccess {
+                    runCatching { syncHealth() }
+                    _statusMessage.value = "记好啦"
+                }.onFailure { _statusMessage.value = it.message ?: "没记上" }
+            }
+        }
+    }
+
+    fun saveHeadacheDay(date: String, headache: Boolean, painkillers: Int, note: String?) {
+        if (!_session.value.joined) {
+            _statusMessage.value = "先加入家庭再记"
+            return
+        }
+        val trimmed = note?.trim()?.takeIf { it.isNotBlank() }?.take(HeadacheMath.MAX_NOTE)
+        viewModelScope.launch {
+            track(_busyCount) {
+                runCatching {
+                    repo.saveHeadacheDay(date, headache, HeadacheMath.clampPills(painkillers), trimmed)
+                }.onSuccess {
+                    runCatching { syncHealth() }
+                    _statusMessage.value = "记好啦"
+                }.onFailure { _statusMessage.value = it.message ?: "没记上" }
+            }
+        }
+    }
+
+    fun clearHeadacheDay(date: String) {
+        if (!_session.value.joined) {
+            _statusMessage.value = "先加入家庭再记"
+            return
+        }
+        viewModelScope.launch {
+            track(_busyCount) {
+                runCatching { repo.clearHeadacheDay(date) }
+                    .onSuccess {
+                        runCatching { syncHealth() }
+                        _statusMessage.value = "清空啦"
+                    }
+                    .onFailure { _statusMessage.value = it.message ?: "没清掉" }
+            }
+        }
     }
 
     fun openTrip(id: Long) {
@@ -592,10 +676,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val remote = action()
             prefs.edit(commit = true) { putString("token", remote.token) }
             applyRemoteSession(remote)
-            _session.update { it.copy(token = remote.token, householdCode = remote.householdCode) }
+            _session.update { it.copy(token = remote.token, householdCode = remote.householdCode, memberId = remote.memberId) }
             _joinPicker.value = null
             runCatching { syncWidget() }
-            runCatching { syncCycles() }
+            syncHealth()
             runCatching { syncTrips() }
             WidgetRefreshWorker.schedule(getApplication())
             WidgetRefreshWorker.enqueueSoon(getApplication())
@@ -626,6 +710,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         WidgetCache.publish(app)
     }
 
+    /** 拉两个人的经期、设置和头疼；单个人失败不影响另一个人。 */
+    private suspend fun syncHealth() {
+        if (!_session.value.joined) return
+        val selfId = _session.value.memberId
+        val family = _members.value.ifEmpty {
+            if (selfId > 0) listOf(MemberDto(id = selfId, name = _profile.value.name)) else emptyList()
+        }
+        if (family.isEmpty()) return
+        val canShare = _features.value.healthSharing
+        val canHeadache = _features.value.headacheLog
+        family.forEach { member ->
+            if (member.id <= 0) return@forEach
+            if (member.id != selfId && !canShare) return@forEach
+            val queryId = member.id.takeIf { it != selfId }
+            runCatching {
+                val cycles = repo.listCycles(queryId)
+                val settings = repo.getCycleSettings(queryId)
+                publishCycles(member.id, cycles, settings)
+            }
+            if (canHeadache) {
+                runCatching {
+                    val days = repo.listHeadacheDays(queryId)
+                    publishHeadaches(member.id, days)
+                }
+            }
+        }
+    }
+
+    private fun publishCycles(memberId: Long, cycles: List<CycleRecord>, settings: CycleSettings) {
+        val state = CycleState(memberId = memberId, cycles = cycles, settings = settings, loaded = true)
+        _cycles.update { it + (memberId to state) }
+        CycleCache.write(getApplication(), state)
+        if (memberId == _session.value.memberId) {
+            CycleReminder.schedule(getApplication(), state)
+        }
+    }
+
+    private fun publishHeadaches(memberId: Long, days: List<HeadacheDay>) {
+        val state = HeadacheState(memberId = memberId, days = days, loaded = true)
+        _headaches.update { it + (memberId to state) }
+        HeadacheCache.write(getApplication(), state)
+    }
+
     private fun applyRemoteSession(remote: SessionDto) {
         val others = remote.members.filter { it.id != remote.memberId }
         val me = remote.members.firstOrNull { it.id == remote.memberId }
@@ -639,6 +766,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             partnerAvatarPreset = partner?.avatarPreset,
             partnerAvatarUrl = partner?.avatarUrl,
         )
+        _members.value = remote.members
         prefs.edit {
             putString("name", remote.name)
             putString("partnerName", partnerName)
@@ -647,15 +775,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             putString("avatarUrl", me?.avatarUrl)
             putString("partnerAvatarPreset", partner?.avatarPreset)
             putString("partnerAvatarUrl", partner?.avatarUrl)
+            putString(PREF_MEMBERS, gson.toJson(remote.members))
         }
-        _session.update { it.copy(householdCode = remote.householdCode) }
+        applyFeatures(remote.features)
+        _session.update { it.copy(householdCode = remote.householdCode, memberId = remote.memberId) }
         val previousId = prefs.getLong(PREF_MEMBER_ID, 0L)
         if (previousId != 0L && previousId != remote.memberId) {
-            CycleCache.clear(getApplication())
-            CycleReminder.cancel(getApplication())
-            _cycle.value = CycleState()
+            clearHealthState()
         }
         prefs.edit { putLong(PREF_MEMBER_ID, remote.memberId) }
+        if (previousId == 0L) {
+            loadHealthCaches()
+        }
     }
 
     private suspend fun syncTrips() {
@@ -678,21 +809,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun syncCycles() {
-        if (!_session.value.joined) return
-        publishCycles(repo.listCycles(), repo.getCycleSettings())
-    }
-
-    private fun publishCycles(cycles: List<CycleRecord>, settings: CycleSettings) {
-        val memberId = prefs.getLong(PREF_MEMBER_ID, 0L)
-        val state = CycleState(memberId, cycles, settings, loaded = true)
-        _cycle.value = state
-        if (memberId != 0L) {
-            CycleCache.write(getApplication(), state)
-            CycleReminder.schedule(getApplication(), state)
-        }
-    }
-
     private fun patchCycleSettings(next: CycleSettings) {
         if (!_session.value.joined) {
             _statusMessage.value = "先加入家庭再改"
@@ -700,9 +816,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             track(_busyCount) {
-                runCatching { publishCycles(_cycle.value.cycles, repo.updateCycleSettings(next)) }
+                runCatching { repo.updateCycleSettings(next) }
+                    .onSuccess { runCatching { syncHealth() } }
                     .onFailure { _statusMessage.value = it.message ?: "设置没保存上" }
             }
+        }
+    }
+
+    private fun cycleState(memberId: Long = _session.value.memberId): CycleState =
+        _cycles.value[memberId] ?: CycleState(memberId = memberId)
+
+    private fun headacheState(memberId: Long = _session.value.memberId): HeadacheState =
+        _headaches.value[memberId] ?: HeadacheState(memberId = memberId)
+
+    private fun clearHealthState() {
+        val app = getApplication<Application>()
+        CycleCache.clear(app)
+        HeadacheCache.clear(app)
+        CycleReminder.cancel(app)
+        _cycles.value = emptyMap()
+        _headaches.value = emptyMap()
+    }
+
+    private fun loadHealthCaches() {
+        val app = getApplication<Application>()
+        val selfId = prefs.getLong(PREF_MEMBER_ID, 0L)
+        val ids = (_members.value.map { it.id } + selfId).filter { it > 0 }.distinct()
+        if (ids.isEmpty()) return
+        val cycles = _cycles.value.toMutableMap()
+        val headaches = _headaches.value.toMutableMap()
+        ids.forEach { id ->
+            CycleCache.read(app, id)?.let { cycles[id] = it }
+            HeadacheCache.read(app, id)?.let { headaches[id] = it }
+        }
+        _cycles.value = cycles
+        _headaches.value = headaches
+    }
+
+    private fun readCachedMembers() {
+        val raw = prefs.getString(PREF_MEMBERS, null) ?: return
+        val list = runCatching {
+            gson.fromJson(raw, Array<MemberDto>::class.java)?.toList()
+        }.getOrNull() ?: return
+        if (list.isNotEmpty()) _members.value = list
+    }
+
+    private fun readCachedFeatures() {
+        _features.value = SessionFeatures(
+            healthSharing = prefs.getBoolean(PREF_FEATURE_SHARING, false),
+            headacheLog = prefs.getBoolean(PREF_FEATURE_HEADACHE, false),
+        )
+    }
+
+    private fun applyFeatures(remote: SessionFeatures?) {
+        val next = remote ?: SessionFeatures()
+        _features.value = next
+        prefs.edit {
+            putBoolean(PREF_FEATURE_SHARING, next.healthSharing)
+            putBoolean(PREF_FEATURE_HEADACHE, next.headacheLog)
         }
     }
 
@@ -721,6 +892,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val PREF_APPEARANCE = "appearance"
+        private const val PREF_MEMBERS = "members"
+        private const val PREF_FEATURE_SHARING = "featureHealthSharing"
+        private const val PREF_FEATURE_HEADACHE = "featureHeadacheLog"
         const val PREF_MEMBER_ID = "memberId"
     }
 }

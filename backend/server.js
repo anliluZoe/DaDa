@@ -2,7 +2,7 @@ const path = require("path");
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
-const { Store, normalizeWidgetCaptionColor, TRIP_KINDS, TRIP_STOP_PHOTO_MAX } = require("./store");
+const { Store, normalizeWidgetCaptionColor, TRIP_KINDS, TRIP_STOP_PHOTO_MAX, MAX_PAINKILLERS_PER_DAY, MAX_HEADACHE_NOTE } = require("./store");
 const { UpdateStore } = require("./updates");
 
 const DATA_ROOT = process.env.SAVE_MONEY_DATA || path.join(__dirname, "data");
@@ -12,6 +12,9 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 *
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+/** 新 App 靠这个标记判断后端是否支持互相查看和头疼记录；老后端没有该字段。 */
+const FEATURES = { healthSharing: true, headacheLog: true };
 
 function requireMember(req, res, next) {
   const header = req.get("authorization") || "";
@@ -45,6 +48,7 @@ function sessionJson(req, token) {
   const payload = store.sessionPayload(token);
   return {
     ...payload,
+    features: FEATURES,
     members: payload.members.map((member) => memberJson(req, member)),
   };
 }
@@ -174,6 +178,15 @@ function readInt(value) {
   return null;
 }
 
+/** 读接口默认看自己；带 memberId 时只能看同家庭的成员，找不到按 404 处理。 */
+function requestedMember(req) {
+  const raw = req.query.memberId;
+  if (raw == null || raw === "") return req.member;
+  const id = readInt(raw);
+  if (id == null || id < 1) return null;
+  return store.memberInHousehold(req.member.household_id, id);
+}
+
 function cycleJson(row) {
   return { id: Number(row.id), start: row.start_date, end: row.end_date ?? null };
 }
@@ -204,7 +217,9 @@ function readCycleSpan(body, fallback) {
 }
 
 app.get("/api/cycles", requireMember, (req, res) => {
-  res.json(store.listCycles(req.member.id).map(cycleJson));
+  const target = requestedMember(req);
+  if (!target) return res.status(404).json({ detail: "找不到这个人" });
+  res.json(store.listCycles(target.id).map(cycleJson));
 });
 
 app.post("/api/cycles", requireMember, (req, res) => {
@@ -229,7 +244,9 @@ app.patch("/api/cycles/:id", requireMember, (req, res) => {
 });
 
 app.get("/api/cycle-settings", requireMember, (req, res) => {
-  res.json(settingsJson(store.getCycleSettings(req.member.id)));
+  const target = requestedMember(req);
+  if (!target) return res.status(404).json({ detail: "找不到这个人" });
+  res.json(settingsJson(store.getCycleSettings(target.id)));
 });
 
 app.patch("/api/cycle-settings", requireMember, (req, res) => {
@@ -260,6 +277,64 @@ app.patch("/api/cycle-settings", requireMember, (req, res) => {
   }
   if (!Object.keys(patch).length) return res.status(400).json({ detail: "没有要改的设置" });
   res.json(settingsJson(store.patchCycleSettings(req.member.id, patch)));
+});
+
+function headacheDayJson(row) {
+  return {
+    date: row.date,
+    headache: Boolean(row.headache),
+    painkillers: Number(row.painkillers),
+    note: row.note ?? null,
+  };
+}
+
+function emptyHeadacheDay(date) {
+  return { date, headache: false, painkillers: 0, note: null };
+}
+
+app.get("/api/headache-days", requireMember, (req, res) => {
+  const target = requestedMember(req);
+  if (!target) return res.status(404).json({ detail: "找不到这个人" });
+  res.json(store.listHeadacheDays(target.id).map(headacheDayJson));
+});
+
+app.put("/api/headache-days/:date", requireMember, (req, res) => {
+  const date = parseIsoDate(req.params.date);
+  if (!date) return res.status(400).json({ detail: "日期要填成 YYYY-MM-DD" });
+  const body = req.body || {};
+  const fields = {};
+  if (Object.prototype.hasOwnProperty.call(body, "headache")) {
+    if (typeof body.headache !== "boolean") return res.status(400).json({ detail: "头疼开关不对" });
+    fields.headache = body.headache;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "painkillers")) {
+    const n = readInt(body.painkillers);
+    if (n == null || n < 0 || n > MAX_PAINKILLERS_PER_DAY) {
+      return res.status(400).json({ detail: `止疼药颗数请填 0–${MAX_PAINKILLERS_PER_DAY}` });
+    }
+    fields.painkillers = n;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "note")) {
+    if (body.note == null || String(body.note).trim() === "") {
+      fields.note = null;
+    } else {
+      const note = String(body.note).trim();
+      if (note.length > MAX_HEADACHE_NOTE) {
+        return res.status(400).json({ detail: `备注最多 ${MAX_HEADACHE_NOTE} 字` });
+      }
+      fields.note = note;
+    }
+  }
+  if (!Object.keys(fields).length) return res.status(400).json({ detail: "没有要记的" });
+  const saved = store.upsertHeadacheDay(req.member.id, date, fields);
+  res.json(saved ? headacheDayJson(saved) : emptyHeadacheDay(date));
+});
+
+app.delete("/api/headache-days/:date", requireMember, (req, res) => {
+  const date = parseIsoDate(req.params.date);
+  if (!date) return res.status(400).json({ detail: "日期要填成 YYYY-MM-DD" });
+  store.deleteHeadacheDay(req.member.id, date);
+  res.json({ ok: true });
 });
 
 function tripJson(row, req, withStops) {

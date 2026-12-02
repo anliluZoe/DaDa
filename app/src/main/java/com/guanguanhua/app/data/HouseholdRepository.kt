@@ -23,6 +23,7 @@ import retrofit2.http.PUT
 import retrofit2.http.PATCH
 import retrofit2.http.Part
 import retrofit2.http.Path
+import retrofit2.http.Query
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -35,12 +36,19 @@ data class MemberDto(
     val avatarUrl: String? = null,
 )
 
+/** 后端能力标记。老后端没有这个字段，解析出来就是 null。 */
+data class SessionFeatures(
+    val healthSharing: Boolean = false,
+    val headacheLog: Boolean = false,
+)
+
 data class SessionDto(
     val token: String,
     val memberId: Long,
     val householdCode: String,
     val name: String,
     val members: List<MemberDto>,
+    val features: SessionFeatures? = null,
 )
 
 data class JoinBody(
@@ -107,7 +115,10 @@ interface GuanGuanHuaApi {
     suspend fun deleteWidgetImage(@Header("Authorization") authorization: String): WidgetDto
 
     @GET("api/cycles")
-    suspend fun listCycles(@Header("Authorization") authorization: String): List<CycleRecord>
+    suspend fun listCycles(
+        @Header("Authorization") authorization: String,
+        @Query("memberId") memberId: Long? = null,
+    ): List<CycleRecord>
 
     @POST("api/cycles")
     suspend fun createCycle(
@@ -123,13 +134,35 @@ interface GuanGuanHuaApi {
     ): Response<CycleRecord>
 
     @GET("api/cycle-settings")
-    suspend fun getCycleSettings(@Header("Authorization") authorization: String): CycleSettings
+    suspend fun getCycleSettings(
+        @Header("Authorization") authorization: String,
+        @Query("memberId") memberId: Long? = null,
+    ): CycleSettings
 
     @PATCH("api/cycle-settings")
     suspend fun patchCycleSettings(
         @Header("Authorization") authorization: String,
         @Body body: okhttp3.RequestBody,
     ): Response<CycleSettings>
+
+    @GET("api/headache-days")
+    suspend fun listHeadacheDays(
+        @Header("Authorization") authorization: String,
+        @Query("memberId") memberId: Long? = null,
+    ): List<HeadacheDay>
+
+    @PUT("api/headache-days/{date}")
+    suspend fun putHeadacheDay(
+        @Header("Authorization") authorization: String,
+        @Path("date") date: String,
+        @Body body: okhttp3.RequestBody,
+    ): Response<HeadacheDay>
+
+    @DELETE("api/headache-days/{date}")
+    suspend fun deleteHeadacheDay(
+        @Header("Authorization") authorization: String,
+        @Path("date") date: String,
+    ): Response<ResponseBody>
 
     @GET("api/trips")
     suspend fun listTrips(@Header("Authorization") authorization: String): List<TripSummary>
@@ -204,6 +237,7 @@ interface GuanGuanHuaApi {
 }
 
 private data class CycleWriteBody(val start: String, val end: String?)
+private data class HeadacheWriteBody(val headache: Boolean, val painkillers: Int, val note: String?)
 
 class HouseholdRepository(private val app: Application) {
     private val prefs = app.getSharedPreferences("session", Context.MODE_PRIVATE)
@@ -276,7 +310,7 @@ class HouseholdRepository(private val app: Application) {
 
     suspend fun clearWidgetImage(): WidgetDto = api().deleteWidgetImage(bearer())
 
-    suspend fun listCycles(): List<CycleRecord> = api().listCycles(bearer())
+    suspend fun listCycles(memberId: Long? = null): List<CycleRecord> = api().listCycles(bearer(), memberId)
 
     suspend fun createCycle(start: String, end: String?): CycleRecord =
         unwrap(api().createCycle(bearer(), jsonBody(CycleWriteBody(start, end))), "没记上")
@@ -284,10 +318,31 @@ class HouseholdRepository(private val app: Application) {
     suspend fun updateCycle(id: Long, start: String, end: String?): CycleRecord =
         unwrap(api().updateCycle(bearer(), id, jsonBody(CycleWriteBody(start, end))), "没改成")
 
-    suspend fun getCycleSettings(): CycleSettings = api().getCycleSettings(bearer())
+    suspend fun getCycleSettings(memberId: Long? = null): CycleSettings = api().getCycleSettings(bearer(), memberId)
 
     suspend fun updateCycleSettings(settings: CycleSettings): CycleSettings =
         unwrap(api().patchCycleSettings(bearer(), jsonBody(settings)), "设置没保存上")
+
+    suspend fun listHeadacheDays(memberId: Long? = null): List<HeadacheDay> =
+        api().listHeadacheDays(bearer(), memberId)
+
+    suspend fun saveHeadacheDay(
+        date: String,
+        headache: Boolean,
+        painkillers: Int,
+        note: String?,
+    ): HeadacheDay =
+        unwrap(
+            api().putHeadacheDay(bearer(), date, jsonBody(HeadacheWriteBody(headache, painkillers, note))),
+            "没记上",
+        )
+
+    suspend fun clearHeadacheDay(date: String) {
+        val response = api().deleteHeadacheDay(bearer(), date)
+        if (!response.isSuccessful) {
+            throw apiFailure(response.code(), response.errorBody()?.string().orEmpty(), "没清掉")
+        }
+    }
 
     suspend fun listTrips(): List<TripSummary> = api().listTrips(bearer())
 

@@ -30,7 +30,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,7 +43,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,6 +62,7 @@ import com.guanguanhua.app.AppViewModel
 import com.guanguanhua.app.cycle.CycleMath
 import com.guanguanhua.app.data.CycleRecord
 import com.guanguanhua.app.data.CycleSettings
+import com.guanguanhua.app.data.CycleState
 import com.guanguanhua.app.ui.theme.QTheme
 import java.io.File
 import java.time.Instant
@@ -71,17 +70,26 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneOffset
 
-private enum class CycleSheet { Record, Edit, Settings }
+private enum class CycleSheet { Record, Edit }
 
+/**
+ * 「健康」页的经期分段。数据按 memberId 取；readOnly 时只显示，不提供任何写操作。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CycleScreen(viewModel: AppViewModel) {
-    val cycle by viewModel.cycle.collectAsStateWithLifecycle()
+fun CycleSection(
+    viewModel: AppViewModel,
+    memberId: Long,
+    readOnly: Boolean,
+    ownerName: String,
+) {
+    val cycles by viewModel.cycles.collectAsStateWithLifecycle()
+    val cycle = cycles[memberId] ?: CycleState(memberId = memberId)
     val session by viewModel.session.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val isReady by viewModel.isReady.collectAsStateWithLifecycle()
-    var monthKey by rememberSaveable { mutableStateOf(YearMonth.now().toString()) }
+    var monthKey by rememberSaveable(memberId) { mutableStateOf(YearMonth.now().toString()) }
     val month = YearMonth.parse(monthKey)
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedIso by rememberSaveable { mutableStateOf<String?>(null) }
@@ -92,55 +100,28 @@ fun CycleScreen(viewModel: AppViewModel) {
     val open = CycleMath.latestOpen(cycle.cycles)
     val openStart = open?.let { CycleMath.parse(it.start) }
     val todayAction = when {
-        !session.joined -> null
+        readOnly || !session.joined -> null
         openStart != null && !today.isBefore(openStart) -> "今天结束了"
         cycle.cycles.none { it.start == today.toString() } -> "今天开始了"
         else -> null
     }
-    val context = LocalContext.current
     val askNotifications = rememberAskNotifications()
     val activeSheet = sheet?.let { runCatching { CycleSheet.valueOf(it) }.getOrNull() }
     val editing = cycle.cycles.firstOrNull { it.id == editingId }
 
-    LaunchedEffect(Unit) { viewModel.refresh() }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(QTheme.colors.screenGlow)
             .padding(horizontal = 20.dp),
     ) {
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("周期", style = androidx.compose.material3.MaterialTheme.typography.headlineSmall, color = QTheme.colors.ink)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    if (session.joined) "轻轻记一下，下次大概心里有数" else "先去「我们」加入家庭，记录才会跟着你的身份走",
-                    style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
-                    color = QTheme.colors.secondary,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(QTheme.colors.paper)
-                    .border(1.dp, QTheme.colors.lineStrong, CircleShape)
-                    .clickable { sheet = CycleSheet.Settings.name },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Outlined.Settings, contentDescription = "周期设置", tint = QTheme.colors.ink)
-            }
-        }
         PullRefreshBox(
             isRefreshing = isRefreshing && isReady,
             onRefresh = { viewModel.refresh() },
-            modifier = Modifier.weight(1f).fillMaxWidth(),
+            modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item {
@@ -148,6 +129,8 @@ fun CycleScreen(viewModel: AppViewModel) {
                         prediction = prediction,
                         todayAction = todayAction,
                         busy = isBusy,
+                        readOnly = readOnly,
+                        ownerName = ownerName,
                         onTodayAction = {
                             if (todayAction == "今天结束了") {
                                 viewModel.recordCycleEnd(today.toString())
@@ -164,6 +147,7 @@ fun CycleScreen(viewModel: AppViewModel) {
                         periodDates = periodDates,
                         predict = prediction.nextStart,
                         ovulation = prediction.ovulation,
+                        interactive = !readOnly,
                         onPrev = { monthKey = month.minusMonths(1).toString() },
                         onNext = { monthKey = month.plusMonths(1).toString() },
                         onDay = { date ->
@@ -178,16 +162,18 @@ fun CycleScreen(viewModel: AppViewModel) {
                         },
                     )
                 }
-                item {
-                    RemindCard(
-                        enabled = cycle.settings.remindEnabled,
-                        joined = session.joined,
-                        busy = isBusy,
-                        onChange = { enabled ->
-                            if (enabled) askNotifications()
-                            viewModel.setCycleRemind(enabled)
-                        },
-                    )
+                if (!readOnly) {
+                    item {
+                        RemindCard(
+                            enabled = cycle.settings.remindEnabled,
+                            joined = session.joined,
+                            busy = isBusy,
+                            onChange = { enabled ->
+                                if (enabled) askNotifications()
+                                viewModel.setCycleRemind(enabled)
+                            },
+                        )
+                    }
                 }
                 item {
                     Text("历史记录", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
@@ -195,7 +181,11 @@ fun CycleScreen(viewModel: AppViewModel) {
                 if (cycle.cycles.isEmpty()) {
                     item {
                         Text(
-                            if (session.joined) "还没有记录。点「今天开始了」，或点日历上的某一天。" else "加入家庭后就能记",
+                            when {
+                                readOnly -> "$ownerName 还没记过周期"
+                                session.joined -> "还没有记录。点「今天开始了」，或点日历上的某一天。"
+                                else -> "加入家庭后就能记"
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(22.dp))
@@ -208,10 +198,14 @@ fun CycleScreen(viewModel: AppViewModel) {
                     }
                 } else {
                     items(cycle.cycles.sortedWith(compareByDescending<CycleRecord> { it.start }.thenByDescending { it.id }), key = { it.id }) { record ->
-                        HistoryRow(record) {
-                            editingId = record.id
-                            sheet = CycleSheet.Edit.name
-                        }
+                        HistoryRow(
+                            record,
+                            onClick = if (readOnly) {
+                                null
+                            } else {
+                                ({ editingId = record.id; sheet = CycleSheet.Edit.name })
+                            },
+                        )
                     }
                 }
             }
@@ -230,7 +224,7 @@ fun CycleScreen(viewModel: AppViewModel) {
                     iso = selectedIso,
                     openStart = openStart,
                     busy = isBusy,
-                    joined = session.joined,
+                    joined = session.joined && !readOnly,
                     onStart = {
                         selectedIso?.let(viewModel::recordCycleStart)
                         sheet = null
@@ -252,34 +246,6 @@ fun CycleScreen(viewModel: AppViewModel) {
                         onClose = { sheet = null },
                     )
                 }
-                CycleSheet.Settings -> SettingsSheet(
-                    settings = cycle.settings,
-                    prediction = prediction,
-                    busy = isBusy,
-                    joined = session.joined,
-                    onReference = viewModel::setCycleReference,
-                    onPeriod = viewModel::setCyclePeriodDays,
-                    onExport = {
-                        val csv = CycleMath.toCsv(cycle.cycles)
-                        val name = "guanguanhua-cycle-${LocalDate.now()}.csv"
-                        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-                        val file = File(dir, name)
-                        file.writeText(csv, Charsets.UTF_8)
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/csv"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            putExtra(Intent.EXTRA_SUBJECT, name)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            clipData = ClipData.newRawUri(name, uri)
-                        }
-                        val launched = runCatching {
-                            context.startActivity(Intent.createChooser(send, "导出 CSV"))
-                        }.isSuccess
-                        viewModel.postStatus(if (launched) "导出好啦 · $name" else "没能打开分享")
-                    },
-                    onClose = { sheet = null },
-                )
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -291,6 +257,8 @@ private fun PredictCard(
     prediction: com.guanguanhua.app.cycle.CyclePrediction,
     todayAction: String?,
     busy: Boolean,
+    readOnly: Boolean,
+    ownerName: String,
     onTodayAction: () -> Unit,
 ) {
     val q = QTheme.colors
@@ -303,7 +271,7 @@ private fun PredictCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "下次大概",
+                if (readOnly) "$ownerName 的下次大概" else "下次大概",
                 color = q.lavender,
                 style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
                 modifier = Modifier
@@ -337,6 +305,7 @@ private fun CalendarCard(
     periodDates: Set<LocalDate>,
     predict: LocalDate?,
     ovulation: LocalDate?,
+    interactive: Boolean,
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onDay: (LocalDate) -> Unit,
@@ -384,54 +353,54 @@ private fun CalendarCard(
             val cell = maxWidth / 7
             Column(modifier = Modifier.fillMaxWidth()) {
                 padded.chunked(7).forEach { week ->
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    week.forEach { date ->
-                        if (date == null) {
-                            Spacer(Modifier.size(cell))
-                        } else {
-                            val isPeriod = date in periodDates
-                            val isPredict = predict == date && !isPeriod
-                            val isOvu = ovulation == date && !isPeriod && predict != date
-                            val isToday = date == today
-                            val bg = when {
-                                isPeriod -> q.roseSoft
-                                isOvu -> q.lavenderSoft
-                                else -> Color.Transparent
-                            }
-                            val fg = when {
-                                isPeriod -> q.rose
-                                isPredict -> q.coral
-                                isOvu -> q.lavender
-                                else -> q.ink
-                            }
-                            val borderColor = when {
-                                isToday && isPeriod -> q.rose
-                                isToday -> q.sky
-                                else -> Color.Transparent
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(cell)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(bg)
-                                    .border(if (isToday) 1.5.dp else 0.dp, borderColor, RoundedCornerShape(14.dp))
-                                    .clickable { onDay(date) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(date.dayOfMonth.toString(), color = fg, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                if (isPredict || isOvu) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomCenter)
-                                            .padding(bottom = 5.dp)
-                                            .size(5.dp)
-                                            .clip(CircleShape)
-                                            .background(if (isPredict) q.coral else q.lavender),
-                                    )
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        week.forEach { date ->
+                            if (date == null) {
+                                Spacer(Modifier.size(cell))
+                            } else {
+                                val isPeriod = date in periodDates
+                                val isPredict = predict == date && !isPeriod
+                                val isOvu = ovulation == date && !isPeriod && predict != date
+                                val isToday = date == today
+                                val bg = when {
+                                    isPeriod -> q.roseSoft
+                                    isOvu -> q.lavenderSoft
+                                    else -> Color.Transparent
+                                }
+                                val fg = when {
+                                    isPeriod -> q.rose
+                                    isPredict -> q.coral
+                                    isOvu -> q.lavender
+                                    else -> q.ink
+                                }
+                                val borderColor = when {
+                                    isToday && isPeriod -> q.rose
+                                    isToday -> q.sky
+                                    else -> Color.Transparent
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(cell)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(bg)
+                                        .border(if (isToday) 1.5.dp else 0.dp, borderColor, RoundedCornerShape(14.dp))
+                                        .clickable(enabled = interactive) { onDay(date) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(date.dayOfMonth.toString(), color = fg, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    if (isPredict || isOvu) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .padding(bottom = 5.dp)
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isPredict) q.coral else q.lavender),
+                                        )
+                                    }
                                 }
                             }
                         }
-                    }
                     }
                 }
             }
@@ -449,7 +418,7 @@ private fun CalendarCard(
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            "点某一天就能记或改。排卵只作参考。",
+            if (interactive) "点某一天就能记或改。排卵只作参考。" else "TA 的记录只能看。",
             color = q.muted,
             fontSize = 11.sp,
             lineHeight = 16.sp,
@@ -504,7 +473,7 @@ private fun RemindCard(enabled: Boolean, joined: Boolean, busy: Boolean, onChang
 }
 
 @Composable
-private fun HistoryRow(record: CycleRecord, onClick: () -> Unit) {
+private fun HistoryRow(record: CycleRecord, onClick: (() -> Unit)?) {
     val q = QTheme.colors
     val start = CycleMath.parse(record.start)
     val end = CycleMath.parse(record.end)
@@ -515,7 +484,7 @@ private fun HistoryRow(record: CycleRecord, onClick: () -> Unit) {
             .clip(RoundedCornerShape(22.dp))
             .background(q.paper)
             .border(1.dp, q.line, RoundedCornerShape(22.dp))
-            .clickable(onClick = onClick)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -525,20 +494,27 @@ private fun HistoryRow(record: CycleRecord, onClick: () -> Unit) {
                 style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
             )
             Text(
-                if (duration == null) "结束日还空着 · 点这里改" else "共 $duration 天 · 点这里改",
+                when {
+                    duration == null && onClick == null -> "结束日还空着"
+                    duration == null -> "结束日还空着 · 点这里改"
+                    onClick == null -> "共 $duration 天"
+                    else -> "共 $duration 天 · 点这里改"
+                },
                 color = q.muted,
                 style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
             )
         }
-        Text(
-            "编辑",
-            color = q.sky,
-            style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(q.skySoft)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-        )
+        if (onClick != null) {
+            Text(
+                "编辑",
+                color = q.sky,
+                style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(q.skySoft)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
     }
 }
 
@@ -648,18 +624,21 @@ private fun DateField(label: String, value: String, onClick: () -> Unit) {
     }
 }
 
+/** 周期设置面板。只有本人看自己的经期时打开；TA 的页面不提供入口。 */
 @Composable
-private fun SettingsSheet(
+internal fun CycleSettingsSheet(
+    cycles: List<CycleRecord>,
     settings: CycleSettings,
     prediction: com.guanguanhua.app.cycle.CyclePrediction,
     busy: Boolean,
     joined: Boolean,
     onReference: (Int?) -> Unit,
     onPeriod: (Int) -> Unit,
-    onExport: () -> Unit,
+    onStatus: (String) -> Unit,
     onClose: () -> Unit,
 ) {
     val q = QTheme.colors
+    val context = LocalContext.current
     val manual = settings.referenceCycleDays != null
     val shownReference = settings.referenceCycleDays ?: CycleMath.suggestedReference(prediction)
     Column(
@@ -711,9 +690,31 @@ private fun SettingsSheet(
             Spacer(Modifier.height(6.dp))
             Text("把历史周期打成表格，方便自己存一份。", color = q.muted, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(12.dp))
-            PillButton("导出 CSV", enabled = joined && !busy, onClick = onExport)
+            PillButton(
+                "导出 CSV",
+                enabled = joined && !busy,
+                onClick = {
+                    val csv = CycleMath.toCsv(cycles)
+                    val name = "guanguanhua-cycle-${LocalDate.now()}.csv"
+                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                    val file = File(dir, name)
+                    file.writeText(csv, Charsets.UTF_8)
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/csv"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, name)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        clipData = ClipData.newRawUri(name, uri)
+                    }
+                    val launched = runCatching {
+                        context.startActivity(Intent.createChooser(send, "导出 CSV"))
+                    }.isSuccess
+                    onStatus(if (launched) "导出好啦 · $name" else "没能打开分享")
+                },
+            )
         }
-        PrivacyTip(title = "隐私", body = "同步到当前登录成员；另一半默认看不见。家庭码切身份时请留心。")
+        PrivacyTip(title = "隐私", body = "同步到当前登录成员；经期和头疼两个人都能看到，只有本人能改。")
         PillButton("关掉", filled = false, onClick = onClose)
     }
 }

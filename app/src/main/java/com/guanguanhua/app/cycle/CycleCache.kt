@@ -9,13 +9,14 @@ import java.time.LocalDate
 /** 上次同步成功的周期，按成员 id 存。换到另一个身份时整段清掉。 */
 object CycleCache {
     private const val PREFS = "cycle"
-    private const val KEY_STATE = "state"
     private const val KEY_NOTIFIED = "notifiedStart"
 
     private val gson = Gson()
 
-    fun read(context: Context): CycleState? {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_STATE, null) ?: return null
+    fun read(context: Context, memberId: Long): CycleState? {
+        if (memberId <= 0) return null
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(stateKey(memberId), null) ?: return null
         val state = runCatching { gson.fromJson(raw, CycleState::class.java) }.getOrNull() ?: return null
         if (state.memberId == 0L) return null
         return state.copy(loaded = true)
@@ -24,7 +25,7 @@ object CycleCache {
     fun write(context: Context, state: CycleState) {
         if (state.memberId == 0L) return
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
-            putString(KEY_STATE, gson.toJson(state))
+            putString(stateKey(state.memberId), gson.toJson(state))
         }
     }
 
@@ -42,4 +43,6 @@ object CycleCache {
             if (start == null) remove(KEY_NOTIFIED) else putString(KEY_NOTIFIED, start.toString())
         }
     }
+
+    private fun stateKey(memberId: Long): String = "state_$memberId"
 }

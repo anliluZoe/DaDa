@@ -25,6 +25,7 @@ class Store {
     this.migrateAvatars();
     this.migrateWidget();
     this.migrateCycles();
+    this.migrateHeadaches();
     this.migrateTrips();
   }
 
@@ -375,6 +376,25 @@ class Store {
     `);
   }
 
+  /** 头疼按天记：一天一条；头疼和止疼药颗数互不依赖，备注两个人可见。 */
+  migrateHeadaches() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS headache_days (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        date TEXT NOT NULL,
+        headache INTEGER NOT NULL DEFAULT 0,
+        painkillers INTEGER NOT NULL DEFAULT 0,
+        note TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (member_id, date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_headache_days_member_date
+        ON headache_days(member_id, date);
+    `);
+  }
+
   /** 家庭桌面组件：一张共享照片 + 一句说明 + 文案颜色，存在 photos 目录。 */
   migrateWidget() {
     const columns = this.db.prepare("PRAGMA table_info(households)").all().map((c) => c.name);
@@ -633,6 +653,66 @@ class Store {
     return this.getCycleSettings(memberId);
   }
 
+  listHeadacheDays(memberId) {
+    return this.db
+      .prepare(
+        `SELECT id, member_id, date, headache, painkillers, note, created_at, updated_at
+         FROM headache_days WHERE member_id = ? ORDER BY date DESC, id DESC`
+      )
+      .all(memberId);
+  }
+
+  getHeadacheDay(memberId, date) {
+    return this.db
+      .prepare(
+        `SELECT id, member_id, date, headache, painkillers, note, created_at, updated_at
+         FROM headache_days WHERE member_id = ? AND date = ?`
+      )
+      .get(memberId, date);
+  }
+
+  /**
+   * 按日期 upsert。传进来的字段已经由 server 校验过。
+   * 更新后既没头疼也没吃药就删掉这一行；备注跟着消失，避免留下没意义的空记录。
+   */
+  upsertHeadacheDay(memberId, date, fields = {}, now = Date.now()) {
+    const existing = this.getHeadacheDay(memberId, date);
+    const headache =
+      fields.headache !== undefined ? (fields.headache ? 1 : 0) : existing?.headache ?? 0;
+    const painkillers =
+      fields.painkillers !== undefined ? fields.painkillers : existing?.painkillers ?? 0;
+    const note = fields.note !== undefined ? fields.note : existing?.note ?? null;
+    if (!headache && !painkillers) {
+      if (existing) {
+        this.db.prepare("DELETE FROM headache_days WHERE member_id = ? AND date = ?").run(memberId, date);
+      }
+      return null;
+    }
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE headache_days SET headache = ?, painkillers = ?, note = ?, updated_at = ?
+           WHERE member_id = ? AND date = ?`
+        )
+        .run(headache, painkillers, note, now, memberId, date);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO headache_days(member_id, date, headache, painkillers, note, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?)`
+        )
+        .run(memberId, date, headache, painkillers, note, now, now);
+    }
+    return this.getHeadacheDay(memberId, date);
+  }
+
+  deleteHeadacheDay(memberId, date) {
+    const result = this.db
+      .prepare("DELETE FROM headache_days WHERE member_id = ? AND date = ?")
+      .run(memberId, date);
+    return result.changes > 0;
+  }
+
   membersForHousehold(householdId) {
     return this.db
       .prepare("SELECT id, name, avatar_preset, avatar_file FROM members WHERE household_id = ? ORDER BY id")
@@ -653,6 +733,13 @@ class Store {
          WHERE m.token = ?`
       )
       .get(token);
+  }
+
+  /** 同家庭的另一个成员；找不到（或不属于这个家庭）返回 undefined。 */
+  memberInHousehold(householdId, memberId) {
+    return this.db
+      .prepare("SELECT * FROM members WHERE id = ? AND household_id = ?")
+      .get(memberId, householdId);
   }
 
   sessionPayload(token) {
@@ -724,6 +811,8 @@ const AVATAR_PRESETS = [
 
 const MAX_WIDGET_CAPTION = 40;
 const DEFAULT_WIDGET_CAPTION_COLOR = "#FFFFFF";
+const MAX_PAINKILLERS_PER_DAY = 20;
+const MAX_HEADACHE_NOTE = 200;
 const TRIP_KINDS = ["住宿", "美食", "风景", "博物馆", "杂物店"];
 const TRIP_STOP_PHOTO_MAX = 6;
 
@@ -747,6 +836,8 @@ module.exports = {
   MAX_HOUSEHOLD_MEMBERS,
   MAX_WIDGET_CAPTION,
   DEFAULT_WIDGET_CAPTION_COLOR,
+  MAX_PAINKILLERS_PER_DAY,
+  MAX_HEADACHE_NOTE,
   TRIP_KINDS,
   TRIP_STOP_PHOTO_MAX,
   normalizeWidgetCaptionColor,

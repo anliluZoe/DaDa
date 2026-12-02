@@ -78,7 +78,7 @@ object CycleReminder {
             return
         }
         val memberId = prefs.getLong(AppViewModel.PREF_MEMBER_ID, 0L)
-        val state = CycleCache.read(app)?.takeIf { it.memberId == memberId } ?: return
+        val state = CycleCache.read(app, memberId) ?: return
         schedule(app, state, force = true)
     }
 
@@ -146,7 +146,7 @@ class CycleReminderWorker(context: Context, params: WorkerParameters) : Coroutin
         val prefs = app.getSharedPreferences("session", Context.MODE_PRIVATE)
         if (prefs.getString("token", "").isNullOrBlank()) return Result.success()
         val memberId = prefs.getLong(AppViewModel.PREF_MEMBER_ID, 0L)
-        var state = CycleCache.read(app)?.takeIf { it.memberId == memberId } ?: return Result.success()
+        var state = CycleCache.read(app, memberId) ?: return Result.success()
         runCatching {
             val cycles = app.repository.listCycles()
             val settings = app.repository.getCycleSettings()
